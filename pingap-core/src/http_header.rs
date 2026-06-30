@@ -342,6 +342,33 @@ pub fn get_cookie_value<'a>(
         })
 }
 
+/// Merges multiple `Cookie` request-header fields into a single field,
+/// joined with "; " as required by RFC 9113 §8.2.3 before the request is
+/// handed to an HTTP/1.1 context (such as an h1 upstream).
+///
+/// HTTP/2 clients are permitted to split the cookie into several header
+/// fields. If they are forwarded unmerged, h1 servers that only read the
+/// first `Cookie` header (e.g. Rack / GitLab) silently lose the rest,
+/// which breaks CSRF/session validation.
+pub fn merge_cookie_headers(req_header: &mut RequestHeader) {
+    // Collect every cookie field up-front as owned strings so we don't hold
+    // an immutable borrow of the header map while mutating it below.
+    let cookies: Vec<String> = req_header
+        .headers
+        .get_all("cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok().map(|s| s.to_string()))
+        .collect();
+    // Only a split cookie (2+ fields) needs merging.
+    if cookies.len() <= 1 {
+        return;
+    }
+    let merged = cookies.join("; ");
+    // Drain all existing cookie fields, then set the single merged value.
+    while req_header.remove_header("cookie").is_some() {}
+    let _ = req_header.insert_header("cookie", merged);
+}
+
 /// Gets the value of a specific query parameter from the request URI.
 pub fn get_query_value<'a>(
     req_header: &'a RequestHeader,
@@ -856,6 +883,30 @@ mod tests {
         assert_eq!(get_cookie_value(&req, "lang"), None);
         // Test for a cookie name that is a prefix of another.
         assert_eq!(get_cookie_value(&req, "the"), None);
+    }
+
+    /// Tests `merge_cookie_headers` — RFC 9113 §8.2.3 cookie field merging.
+    #[test]
+    fn test_merge_cookie_headers() {
+        // Multiple split cookie fields (HTTP/2 style) -> single joined field.
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("cookie", "a=1").unwrap();
+        req.append_header("cookie", "b=2").unwrap();
+        req.append_header("cookie", "c=3").unwrap();
+        merge_cookie_headers(&mut req);
+        assert_eq!(req.headers.get_all("cookie").iter().count(), 1);
+        assert_eq!(get_req_header_value(&req, "cookie"), Some("a=1; b=2; c=3"));
+
+        // A single cookie field is left untouched.
+        let mut req_single = RequestHeader::build("GET", b"/", None).unwrap();
+        req_single.append_header("cookie", "only=1").unwrap();
+        merge_cookie_headers(&mut req_single);
+        assert_eq!(get_req_header_value(&req_single, "cookie"), Some("only=1"));
+
+        // No cookie at all -> no panic, none inserted.
+        let mut req_none = RequestHeader::build("GET", b"/", None).unwrap();
+        merge_cookie_headers(&mut req_none);
+        assert_eq!(get_req_header_value(&req_none, "cookie"), None);
     }
 
     #[test]

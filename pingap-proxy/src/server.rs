@@ -1298,6 +1298,10 @@ impl ProxyHttp for Server {
         debug!(target: LOG_TARGET, "--> upstream request filter");
         defer!(debug!(target: LOG_TARGET, "<-- upstream request filter"););
         set_append_proxy_headers(session, ctx, upstream_response);
+        // RFC 9113 §8.2.3: merge split HTTP/2 cookie fields into a single
+        // header before forwarding to the (HTTP/1.1) upstream, so h1 servers
+        // that read only the first Cookie header (Rack/GitLab) see all cookies.
+        pingap_core::merge_cookie_headers(upstream_response);
         Ok(())
     }
     /// Filters request body chunks before sending upstream.
