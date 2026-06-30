@@ -577,11 +577,24 @@ impl LocationInstance for Location {
         }
         debug!(category = LOG_CATEGORY, new_path, "rewrite path");
 
-        // set new uri
-        if let Err(e) =
-            new_path.parse::<http::Uri>().map(|uri| header.set_uri(uri))
-        {
-            error!(category = LOG_CATEGORY, error = %e, location = self.name.as_ref(), "new path parse fail");
+        // Rebuild the URI while preserving the original scheme + authority.
+        // For HTTP/2 the authority (Host) lives in the request URI, so replacing
+        // the whole URI with a path-only one drops it and an empty Host is
+        // forwarded to the (HTTP/1.1) upstream — strict servers (nginx) reject
+        // it with 400. Only path_and_query should change during a rewrite.
+        let mut parts = header.uri.clone().into_parts();
+        let built = new_path
+            .parse::<http::uri::PathAndQuery>()
+            .map_err(|e| e.to_string())
+            .and_then(|path_and_query| {
+                parts.path_and_query = Some(path_and_query);
+                http::Uri::from_parts(parts).map_err(|e| e.to_string())
+            });
+        match built {
+            Ok(uri) => header.set_uri(uri),
+            Err(e) => {
+                error!(category = LOG_CATEGORY, error = %e, location = self.name.as_ref(), "rewrite uri build fail");
+            },
         }
 
         (true, variables)
@@ -756,6 +769,42 @@ mod tests {
         assert_eq!(false, matched);
         assert_eq!(None, variables);
         assert_eq!("/api/me?abc=1", req_header.uri.to_string());
+    }
+
+    #[test]
+    fn test_rewrite_preserves_authority() {
+        // HTTP/2 requests carry the authority (Host) in the URI. A rewrite must
+        // keep scheme + authority intact; otherwise an empty Host is forwarded
+        // to the HTTP/1.1 upstream and strict servers (nginx) reject it with 400.
+        let lo = Location::new(
+            "lo",
+            &LocationConf {
+                upstream: Some("dash".to_string()),
+                rewrite: Some("^/dashboard/ /".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // h2 stores the authority in the URI (RequestHeader::build only accepts
+        // origin-form, so set an absolute URI to mimic an h2 request).
+        let mut req_header =
+            RequestHeader::build("GET", b"/dashboard/x?a=1", None).unwrap();
+        req_header.set_uri(
+            "https://local.webcash.work/dashboard/x?a=1"
+                .parse()
+                .unwrap(),
+        );
+        let (matched, _) = lo.rewrite(&mut req_header, None);
+        assert_eq!(true, matched);
+        // authority must survive the rewrite (h2 :authority -> h1 Host)
+        assert_eq!(
+            Some("local.webcash.work"),
+            req_header.uri.authority().map(|a| a.host())
+        );
+        assert_eq!(
+            "/x?a=1",
+            req_header.uri.path_and_query().unwrap().to_string()
+        );
     }
 
     #[tokio::test]
