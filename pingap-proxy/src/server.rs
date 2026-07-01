@@ -694,6 +694,11 @@ impl Server {
 
 const MODULE_GRPC_WEB: &str = "grpc-web";
 
+/// Generic Server header value sent on every client-bound response so the
+/// proxy/upstream platform identity (pingap/Pingora/uvicorn/nginx version)
+/// is not leaked. Must be a non-identifying value — never "pingap"/"Pingora".
+const SERVER_NAME: &str = "webcash";
+
 impl Server {
     #[inline]
     fn get_context_plugins(
@@ -1426,6 +1431,11 @@ impl ProxyHttp for Server {
             let _ = upstream_response
                 .insert_header("server-timing", ctx.generate_server_timing());
         }
+        // normalize Server for all proxied/cached responses (overwrites the
+        // upstream value e.g. uvicorn/nginx). response_filter is the last
+        // mutable point before the downstream write on both H1 and H2.
+        let _ =
+            upstream_response.insert_header(http::header::SERVER, SERVER_NAME);
         Ok(())
     }
 
@@ -1576,9 +1586,11 @@ impl ProxyHttp for Server {
             "text/html; charset=utf-8"
         };
         let _ = resp.insert_header(http::header::CONTENT_TYPE, content_type);
-        let _ = resp.insert_header("X-Pingap-EType", error_type);
         let _ = resp
             .insert_header(http::header::CONTENT_LENGTH, buf.len().to_string());
+        // overwrite pingora's `Server: Pingora` on internally-generated errors
+        // (fail_to_proxy writes resp directly, bypassing response_filter)
+        let _ = resp.insert_header(http::header::SERVER, SERVER_NAME);
 
         let user_agent = server_session
             .get_header(http::header::USER_AGENT)

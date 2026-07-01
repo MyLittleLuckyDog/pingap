@@ -274,6 +274,10 @@ impl HttpResponse {
                 Ok(())
             };
 
+        // Hide platform identity on self-served responses (admin/metrics/
+        // redirect/plugin Respond). Proxied responses use a different path.
+        add_header(&header::SERVER, &HeaderValue::from_static("webcash"))?;
+
         // Add the Content-Length header based on the body size.
         add_header(
             &header::CONTENT_LENGTH,
@@ -364,6 +368,12 @@ where
                 resp.insert_header(name.to_owned(), value)?;
             }
         }
+
+        // Hide platform identity on self-served chunked responses.
+        resp.insert_header(
+            header::SERVER,
+            HeaderValue::from_static("webcash"),
+        )?;
 
         // Add the mandatory `Transfer-Encoding: chunked` header.
         let chunked = HTTP_HEADER_TRANSFER_CHUNKED.clone();
