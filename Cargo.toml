@@ -283,3 +283,21 @@ uuid = { version = "1.23.3", features = [
 walkdir = "2.5.0"
 x509-parser = "0.18.1"
 zstd = "0.13.3"
+
+# ── webcash fork: pingora SERVER_NAME 은닉 (b"Pingora"→b"webcash") ──
+[patch.crates-io]
+pingora = { path = "/home/webcash/setup/pingora-fork/pingora" }
+pingora-cache = { path = "/home/webcash/setup/pingora-fork/pingora-cache" }
+pingora-core = { path = "/home/webcash/setup/pingora-fork/pingora-core" }
+pingora-error = { path = "/home/webcash/setup/pingora-fork/pingora-error" }
+pingora-header-serde = { path = "/home/webcash/setup/pingora-fork/pingora-header-serde" }
+pingora-http = { path = "/home/webcash/setup/pingora-fork/pingora-http" }
+pingora-ketama = { path = "/home/webcash/setup/pingora-fork/pingora-ketama" }
+pingora-limits = { path = "/home/webcash/setup/pingora-fork/pingora-limits" }
+pingora-load-balancing = { path = "/home/webcash/setup/pingora-fork/pingora-load-balancing" }
+pingora-lru = { path = "/home/webcash/setup/pingora-fork/pingora-lru" }
+pingora-openssl = { path = "/home/webcash/setup/pingora-fork/pingora-openssl" }
+pingora-pool = { path = "/home/webcash/setup/pingora-fork/pingora-pool" }
+pingora-proxy = { path = "/home/webcash/setup/pingora-fork/pingora-proxy" }
+pingora-runtime = { path = "/home/webcash/setup/pingora-fork/pingora-runtime" }
+pingora-timeout = { path = "/home/webcash/setup/pingora-fork/pingora-timeout" }
