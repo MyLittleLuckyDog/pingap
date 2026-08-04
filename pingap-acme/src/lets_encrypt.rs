@@ -33,6 +33,7 @@ use pingap_certificate::{
 };
 use pingap_config::{
     Category, CertificateConf, ConfigManager, PingapConfig, StorageConf,
+    Validate,
 };
 use pingap_core::BackgroundTask;
 use pingap_core::Error as ServiceError;
@@ -269,6 +270,44 @@ async fn handle_successful_renewal(
                 ..Default::default()
             })
             .await;
+    }
+
+    // Fail-closed gate matching boot (`src/main.rs:503`, `config.validate()`)
+    // and the admin API (`src/plugin/admin.rs:418`, `conf.validate()`):
+    // both refuse to let a certificate config take effect unless
+    // `CertificateConf::validate()` passes. This ACME renewal path used to
+    // skip that check entirely and hand `config.certificates` straight to
+    // `try_update_certificates` -> `parse_certificates`, whose `TryFrom`
+    // failure is a soft-skip (log + continue), not a hard reject. That
+    // meant a `verify_client = true` certificate whose `client_ca_cert`
+    // became unreadable at exactly the wrong renewal moment would silently
+    // drop out of the store, and its domain would fall through to a
+    // non-verifying wildcard/default certificate (fail-open). Validate
+    // every certificate in the freshly loaded config here -- not just the
+    // one that was just renewed -- because `try_update_certificates`
+    // replaces the *entire* dynamic certs map in one call, so a validation
+    // failure on any unrelated certificate must also block this update and
+    // leave the previously-installed certificates serving unchanged.
+    if let Err(e) = config.certificates.values().try_for_each(|c| c.validate())
+    {
+        let message = e.to_string();
+        error!(
+            target: LOG_TARGET,
+            error = message,
+            domains = domains.join(","),
+            "renewed config failed validate(), refusing to apply certificate update"
+        );
+        if let Some(sender) = &sender {
+            sender
+                .notify(NotificationData {
+                    category: "parse_certificate_fail".to_string(),
+                    level: NotificationLevel::Error,
+                    message,
+                    ..Default::default()
+                })
+                .await;
+        }
+        return Ok(());
     }
 
     let (_, error) = try_update_certificates(provider, &config.certificates);

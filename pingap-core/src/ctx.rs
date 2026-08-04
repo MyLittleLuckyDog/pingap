@@ -130,6 +130,12 @@ pub struct ConnectionInfo {
     pub tls_version: Option<String>,
     /// The TLS cipher used for the connection, if any.
     pub tls_cipher: Option<String>,
+    /// The Organization (O=) of the client's TLS certificate, if a client
+    /// certificate was presented and verified. None for every connection
+    /// that did not hit an mTLS-enabled certificate entry.
+    pub tls_client_org: Option<String>,
+    /// The serial number of the client's TLS certificate, if presented.
+    pub tls_client_serial: Option<String>,
     /// Indicates whether the connection was reused (e.g., HTTP keep-alive).
     pub reused: bool,
 }
@@ -394,6 +400,10 @@ pub struct DigestDetail {
     pub tls_version: Option<String>,
     /// TLS cipher suite in use if using HTTPS
     pub tls_cipher: Option<String>,
+    /// Organization (O=) of the client's TLS certificate, if presented.
+    pub tls_client_org: Option<String>,
+    /// Serial number of the client's TLS certificate, if presented.
+    pub tls_client_serial: Option<String>,
 }
 
 #[inline]
@@ -436,6 +446,8 @@ pub fn get_digest_detail(digest: &Digest) -> DigestDetail {
         tls_established: timing_to_ms(digest.timing_digest.last()),
         tls_version: Some(ssl_digest.version.to_string()),
         tls_cipher: Some(ssl_digest.cipher.to_string()),
+        tls_client_org: ssl_digest.organization.clone(),
+        tls_client_serial: ssl_digest.serial_number.clone(),
     }
 }
 
@@ -700,6 +712,16 @@ impl Ctx {
             },
             "tls_cipher" => {
                 if let Some(value) = &self.conn.tls_cipher {
+                    buf.extend(value.as_bytes());
+                }
+            },
+            "tls_client_org" => {
+                if let Some(value) = &self.conn.tls_client_org {
+                    buf.extend(value.as_bytes());
+                }
+            },
+            "tls_client_serial" => {
+                if let Some(value) = &self.conn.tls_client_serial {
                     buf.extend(value.as_bytes());
                 }
             },

@@ -22,7 +22,7 @@ use pingora::listeners::tls::TlsSettings;
 use pingora::tls::ext;
 use pingora::tls::pkey::{PKey, Private};
 use pingora::tls::ssl::SslVersion;
-use pingora::tls::ssl::{NameType, SslRef};
+use pingora::tls::ssl::{NameType, SslRef, SslVerifyMode};
 use pingora::tls::x509::X509;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -287,6 +287,31 @@ impl pingora::listeners::TlsAccept for GlobalCertificate {
 
         if let Some((cert, key)) = &d.certificate {
             ssl_certificate(ssl, cert, key, &d.chain_certificates);
+        }
+
+        // mTLS client-certificate verification. Structurally unreachable
+        // for every certificate entry that does not set client_ca (i.e.
+        // every existing cert -- login, gitlab, gbrain, marker, work_os,
+        // all ~70 we-ax entries -- all leave client_ca at its #[derive(
+        // Default)] None, since none of them set verify_client). OpenSSL's
+        // default is SSL_VERIFY_NONE unless set_verify is called, so those
+        // connections are provably unaffected.
+        //
+        // Ordering is load-bearing: set_verify is called BEFORE the store
+        // is attached. If ssl_set_verify_cert_store then fails, the SSL
+        // object still requires a peer cert (PEER|FAIL_IF_NO_PEER_CERT
+        // already set) and falls back to verifying against the acceptor's
+        // SSL_CTX-level store. That store is never populated anywhere in
+        // this codebase (grepped for set_default_verify_paths/set_ca_file/
+        // set_cert_store across pingap-src and pingora-fork's TlsSettings
+        // construction: zero hits), so the fallback store is empty and any
+        // peer cert fails chain verification -- the error path stays
+        // fail-closed, not fail-open.
+        if let Some(store) = &d.client_ca {
+            ssl.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+            if let Err(e) = ext::ssl_set_verify_cert_store(ssl, &**store) {
+                error!(target: LOG_TARGET, error = %e, "client CA store set fail");
+            }
         }
     }
 }

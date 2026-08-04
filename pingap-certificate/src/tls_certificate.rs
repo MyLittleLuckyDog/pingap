@@ -24,6 +24,7 @@ use pingap_config::CertificateConf;
 use pingap_config::Hashable;
 use pingora::tls::pkey::{PKey, Private};
 use pingora::tls::x509::X509;
+use pingora::tls::x509::store::{X509Store, X509StoreBuilder};
 use std::sync::Arc;
 use tracing::info;
 
@@ -33,9 +34,10 @@ const ERROR_CERTIFICATE: &str = "certificate";
 const ERROR_X509: &str = "x509_from_pem";
 const ERROR_PRIVATE_KEY: &str = "private_key_from_pem";
 const ERROR_CA: &str = "ca";
+const ERROR_CLIENT_CA: &str = "client_ca";
 
 /// Represents a TLS certificate with its associated data
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TlsCertificate {
     // Optional name identifier for the certificate
     pub name: Option<String>,
@@ -53,6 +55,25 @@ pub struct TlsCertificate {
     pub is_ca: bool,
     // Buffer days for certificate renewal
     pub buffer_days: u16,
+    // CA store used to verify client certificates for mTLS. `None` for
+    // every certificate entry that does not opt in via `verify_client`.
+    pub client_ca: Option<Arc<X509Store>>,
+}
+
+impl std::fmt::Debug for TlsCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsCertificate")
+            .field("name", &self.name)
+            .field("chain_certificates", &self.chain_certificates)
+            .field("certificate", &self.certificate)
+            .field("domains", &self.domains)
+            .field("info", &self.info)
+            .field("hash_key", &self.hash_key)
+            .field("is_ca", &self.is_ca)
+            .field("buffer_days", &self.buffer_days)
+            .field("client_ca", &self.client_ca.is_some())
+            .finish()
+    }
 }
 
 impl TryFrom<&CertificateConf> for TlsCertificate {
@@ -97,6 +118,85 @@ impl TryFrom<&CertificateConf> for TlsCertificate {
                 message: e.to_string(),
             }
         })?;
+
+        // mTLS client-certificate verification (opt-in per certificate
+        // entry). This TryFrom-level Err is defense in depth ONLY: the
+        // primary fail-closed enforcement is
+        // pingap_config::CertificateConf::validate() (pingap-config/src/
+        // common.rs), which hard-rejects the whole config at load/reload
+        // time. An Err returned from here alone is soft-skipped by
+        // pingap-certificate::dynamic_certificate::parse_certificates
+        // (logged, cert name dropped) -- do not rely on this branch alone
+        // for fail-closed.
+        let client_ca = if value.verify_client.unwrap_or_default() {
+            if value.is_ca.unwrap_or_default() {
+                return Err(Error::Invalid {
+                    category: ERROR_CLIENT_CA.to_string(),
+                    message: "verify_client cannot be combined with is_ca"
+                        .to_string(),
+                });
+            }
+            // Mirrors CertificateConf::validate() in pingap-config/src/
+            // common.rs -- must check the SAME predicate there, not just
+            // is_default: a `domains = "*"` entry reaches the identical
+            // DEFAULT_SERVER_NAME map key in parse_certificates() below
+            // without ever setting is_default (see that file's comment for
+            // the full adversarial-review writeup).
+            let resolves_to_default_slot = value.is_default.unwrap_or_default()
+                || value
+                    .domains
+                    .as_deref()
+                    .unwrap_or_default()
+                    .split(',')
+                    .any(|d| d.trim() == "*");
+            if resolves_to_default_slot {
+                return Err(Error::Invalid {
+                    category: ERROR_CLIENT_CA.to_string(),
+                    message: "verify_client cannot be combined with \
+                              is_default, or a domains entry of \"*\""
+                        .to_string(),
+                });
+            }
+            let ca_pem = value.client_ca_cert.clone().unwrap_or_default();
+            if ca_pem.is_empty() {
+                return Err(Error::Invalid {
+                    category: ERROR_CLIENT_CA.to_string(),
+                    message:
+                        "verify_client is enabled but client_ca_cert is not set"
+                            .to_string(),
+                });
+            }
+            let buf_list = pingap_util::convert_pem(&ca_pem).map_err(|e| {
+                Error::Invalid {
+                    category: ERROR_CLIENT_CA.to_string(),
+                    message: e.to_string(),
+                }
+            })?;
+            // Empty builder: only certs from the operator's bundle are
+            // trusted. Do NOT call set_default_paths() here -- that would
+            // trust the system CA set and let any publicly-issued client
+            // cert pass.
+            let mut builder =
+                X509StoreBuilder::new().map_err(|e| Error::Invalid {
+                    category: ERROR_CLIENT_CA.to_string(),
+                    message: e.to_string(),
+                })?;
+            for buf in &buf_list {
+                let ca_cert =
+                    X509::from_pem(buf).map_err(|e| Error::Invalid {
+                        category: ERROR_CLIENT_CA.to_string(),
+                        message: e.to_string(),
+                    })?;
+                builder.add_cert(ca_cert).map_err(|e| Error::Invalid {
+                    category: ERROR_CLIENT_CA.to_string(),
+                    message: e.to_string(),
+                })?;
+            }
+            Some(Arc::new(builder.build()))
+        } else {
+            None
+        };
+
         Ok(TlsCertificate {
             hash_key,
             chain_certificates,
@@ -105,6 +205,7 @@ impl TryFrom<&CertificateConf> for TlsCertificate {
             info: Some(info),
             is_ca: value.is_ca.unwrap_or_default(),
             buffer_days: value.buffer_days.unwrap_or_default(),
+            client_ca,
             ..Default::default()
         })
     }

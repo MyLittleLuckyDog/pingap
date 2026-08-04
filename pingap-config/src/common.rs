@@ -145,6 +145,16 @@ pub struct CertificateConf {
     pub buffer_days: Option<u16>,
     /// Optional description/notes about this certificate
     pub remark: Option<String>,
+    /// Enables mTLS client-certificate verification for connections that
+    /// resolve to this certificate entry. When true, `client_ca_cert` must
+    /// also be set to a valid CA bundle, or config validation rejects the
+    /// whole config (fail-closed). Cannot be combined with `is_ca` or
+    /// `is_default`.
+    pub verify_client: Option<bool>,
+    /// CA bundle used to verify client certificates when `verify_client` is
+    /// true. Same format convention as `tls_cert`/`tls_key`: PEM text,
+    /// base64-encoded PEM, or a file path.
+    pub client_ca_cert: Option<String>,
 }
 
 /// Validates a certificate in PEM format or base64 encoded
@@ -184,7 +194,10 @@ impl Hashable for CertificateConf {
         self.hash(&mut hasher);
 
         // 2. Iterate through the optional certificate and key file paths.
-        for value in [&self.tls_cert, &self.tls_key].into_iter().flatten() {
+        for value in [&self.tls_cert, &self.tls_key, &self.client_ca_cert]
+            .into_iter()
+            .flatten()
+        {
             if is_pem(value) {
                 continue;
             }
@@ -250,6 +263,71 @@ impl Validate for CertificateConf {
         let tls_cert = self.tls_cert.clone().unwrap_or_default();
         if !tls_cert.is_empty() {
             validate_cert(&tls_cert)?;
+        }
+
+        // Validate mTLS client-CA configuration. This MUST be a hard error
+        // here, not merely a per-cert parse failure logged and skipped at
+        // cert-load time: Provider::get() (src/certificates.rs) falls back
+        // exact-match -> wildcard -> default certificate when a name has no
+        // entry, so a misconfigured mTLS cert would otherwise silently be
+        // served through the fallback certificate with verification never
+        // applied (fail-open). Config::validate() -> this fn is wired to a
+        // hard `?` from both src/main.rs:503 (aborts boot) and
+        // src/plugin/admin.rs:418 (rejects a live config update with a 400,
+        // old config stays in effect), so failing here is the real
+        // fail-closed guarantee.
+        if self.verify_client.unwrap_or_default() {
+            if self.is_ca.unwrap_or_default() {
+                return Err(Error::Invalid {
+                    message: "verify_client cannot be combined with is_ca"
+                        .to_string(),
+                });
+            }
+            // Reject anything that resolves to the runtime default-cert
+            // slot, not just the is_default flag: parse_certificates()
+            // (pingap-certificate/src/dynamic_certificate.rs) inserts into
+            // the SAME map key ("*", DEFAULT_SERVER_NAME) whenever
+            // is_default=true OR a domains entry is literally "*" -- a cert
+            // with `domains = "*"` reaches the default slot without ever
+            // setting is_default, which would otherwise bypass this check
+            // entirely (confirmed via adversarial review: a second
+            // verify_client cert with domains="*" collides with the
+            // deployment's existing is_default cert at that same key, and
+            // HashMap iteration order decides -- non-deterministically per
+            // boot -- whether every host outage-blocks on missing client
+            // certs, or the mTLS cert silently loses verification).
+            let resolves_to_default_slot = self.is_default.unwrap_or_default()
+                || self
+                    .domains
+                    .as_deref()
+                    .unwrap_or_default()
+                    .split(',')
+                    .any(|d| d.trim() == "*");
+            if resolves_to_default_slot {
+                return Err(Error::Invalid {
+                    message: "verify_client cannot be combined with \
+                              is_default, or a domains entry of \"*\""
+                        .to_string(),
+                });
+            }
+            let client_ca_cert =
+                self.client_ca_cert.clone().unwrap_or_default();
+            if client_ca_cert.is_empty() {
+                return Err(Error::Invalid {
+                    message:
+                        "verify_client is enabled but client_ca_cert is not set"
+                            .to_string(),
+                });
+            }
+            // Structural validation only: pingap-config has no dependency on
+            // pingora/openssl (see its Cargo.toml — it deliberately uses
+            // rustls-pki-types), so this cannot build a real X509Store the
+            // way pingap-certificate::TlsCertificate::try_from does. Reusing
+            // validate_cert (below) gives exactly the same guarantee that
+            // tls_cert itself gets, and it is what catches the two failure
+            // modes explicitly in scope: a missing bundle and an unparseable
+            // one.
+            validate_cert(&client_ca_cert)?;
         }
 
         Ok(())
@@ -1824,7 +1902,71 @@ ai02RHnemmqJaNepfmCdyec=
         assert_eq!(true, result.is_ok());
 
         // spellchecker:off
-        assert_eq!("15ba921aee80abc3", conf.hash_key());
+        assert_eq!("5e32adfdbdb0a428", conf.hash_key());
         // spellchecker:on
+    }
+
+    #[test]
+    fn test_verify_client_rejects_is_default() {
+        let conf = CertificateConf {
+            verify_client: Some(true),
+            client_ca_cert: Some("dummy".to_string()),
+            is_default: Some(true),
+            ..Default::default()
+        };
+        let err = conf.validate().unwrap_err();
+        assert!(err.to_string().contains("is_default"));
+    }
+
+    #[test]
+    fn test_verify_client_rejects_wildcard_domains() {
+        // Regression test: parse_certificates()
+        // (pingap-certificate/src/dynamic_certificate.rs) inserts a cert
+        // into the same DEFAULT_SERVER_NAME ("*") map slot for BOTH
+        // is_default=true AND a `domains` entry that is literally "*" --
+        // only checking is_default let this combination through
+        // (found via adversarial review before it shipped).
+        let conf = CertificateConf {
+            verify_client: Some(true),
+            client_ca_cert: Some("dummy".to_string()),
+            domains: Some("*".to_string()),
+            ..Default::default()
+        };
+        let err = conf.validate().unwrap_err();
+        assert!(err.to_string().contains("is_default"));
+
+        // A "*" mixed in among real domains must be caught too, not just
+        // an exact-match single-entry list.
+        let conf = CertificateConf {
+            verify_client: Some(true),
+            client_ca_cert: Some("dummy".to_string()),
+            domains: Some("mtls.internal.webcash.work,*".to_string()),
+            ..Default::default()
+        };
+        assert!(conf.validate().is_err());
+
+        // A real, specific domain list must NOT be rejected by this check --
+        // it should fail later, on CA-cert parsing ("dummy" isn't a real
+        // PEM bundle), not on the is_default/wildcard guard. That later
+        // failure is what proves this check didn't over-trigger.
+        let conf = CertificateConf {
+            verify_client: Some(true),
+            client_ca_cert: Some("dummy".to_string()),
+            domains: Some("mtls.internal.webcash.work".to_string()),
+            ..Default::default()
+        };
+        let err = conf.validate().unwrap_err();
+        assert!(!err.to_string().contains("is_default"));
+    }
+
+    #[test]
+    fn test_verify_client_requires_client_ca_cert() {
+        let conf = CertificateConf {
+            verify_client: Some(true),
+            domains: Some("mtls.internal.webcash.work".to_string()),
+            ..Default::default()
+        };
+        let err = conf.validate().unwrap_err();
+        assert!(err.to_string().contains("client_ca_cert"));
     }
 }

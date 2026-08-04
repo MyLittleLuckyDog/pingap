@@ -479,6 +479,8 @@ impl Server {
             }
             ctx.conn.tls_cipher = digest_detail.tls_cipher;
             ctx.conn.tls_version = digest_detail.tls_version;
+            ctx.conn.tls_client_org = digest_detail.tls_client_org;
+            ctx.conn.tls_client_serial = digest_detail.tls_client_serial;
         };
         accept_request();
 
@@ -1303,6 +1305,23 @@ impl ProxyHttp for Server {
         debug!(target: LOG_TARGET, "--> upstream request filter");
         defer!(debug!(target: LOG_TARGET, "<-- upstream request filter"););
         set_append_proxy_headers(session, ctx, upstream_response);
+        // mTLS identity header. upstream_response starts as a CLONE of the
+        // raw inbound client request headers (pingora-proxy/src/proxy_h1.rs
+        // and proxy_h2.rs both do `session.req_header().clone()` before
+        // calling this filter), so an attacker can pre-set
+        // X-Webcash-Client-Org on their raw request even without presenting
+        // any client certificate. Skip-insert-when-None is NOT enough --
+        // that value must be unconditionally stripped, not merely left
+        // alone, then conditionally re-inserted. insert_header maps to
+        // http::HeaderMap::insert (full replace, never merge/append; traced
+        // through pingora-http/src/lib.rs insert_header_value ->
+        // HMap::insert where HMap = http::HeaderMap), so when it IS
+        // inserted it always wins over anything already present.
+        if let Some(org) = &ctx.conn.tls_client_org {
+            upstream_response.insert_header("X-Webcash-Client-Org", org)?;
+        } else {
+            upstream_response.remove_header("X-Webcash-Client-Org");
+        }
         // RFC 9113 §8.2.3: merge split HTTP/2 cookie fields into a single
         // header before forwarding to the (HTTP/1.1) upstream, so h1 servers
         // that read only the first Cookie header (Rack/GitLab) see all cookies.
